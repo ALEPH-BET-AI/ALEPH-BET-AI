@@ -1,15 +1,15 @@
-"""
-ALEPH BET AI 5.0 — FOOTBALL ONLY
-DataSportsAPI v2 | Telegram | PostgreSQL séparé ou JSON local
 
-- Matchs seniors uniquement.
-- Exclusion des compétitions jeunes et équipes réserves.
-- Seules les sélections des 5 rencontres affichées sont enregistrées.
-- L'indice de solidité est heuristique, jamais une probabilité.
-- Le règlement des sélections est manuel via /regler.
 """
+ALEPH BET AI 5.0 PREMIUM — FOOTBALL ONLY
+DataSportsAPI v2 | Telegram | PostgreSQL / JSON
 
-from __future__ import annotations
+- Football seniors uniquement
+- Jeunes et réserves exclus
+- 3 rencontres maximum par analyse
+- 1 seul marché par rencontre
+- Analyse stricte sans pronostic forcé
+- Règlement manuel des résultats
+"""
 
 import asyncio
 import json
@@ -19,12 +19,16 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    TypeHandler,
+)
 
 try:
     import psycopg
@@ -34,14 +38,14 @@ except ImportError:
     dict_row = None
 
 
-# ============================================================
+# ==================================================
 # CONFIGURATION
-# ============================================================
+# ==================================================
 
-APP_NAME = "ALEPH BET AI 5.0 FOOTBALL"
+APP_NAME = "ALEPH BET AI 5.0 PREMIUM FOOTBALL"
 
 API_BASE = os.getenv(
-    "DATASPORTS_API_BASE",
+    "DATASPORT_API_BASE",
     "https://api.datasportsapi.com"
 ).rstrip("/")
 
@@ -50,9 +54,10 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "").strip().strip("/")
+
 PORT = int(os.getenv("PORT", "10000"))
 
-# Stockage indépendant du 5.1.
 DATA_FILE = Path(
     os.getenv("ALEPH_DATA_FILE", "aleph_football_5_0.json")
 )
@@ -60,38 +65,33 @@ DATA_FILE = Path(
 DB_TABLE = "aleph_football_picks"
 
 REQUEST_GAP = max(
-    0.0,
+    0,
     float(os.getenv("API_REQUEST_GAP", "6.3"))
 )
 
-MAX_PAGES = max(
-    1,
-    min(int(os.getenv("MAX_FIXTURE_PAGES", "3")), 20)
-)
+MAX_PAGES = 3
+MAX_FIXTURES = 20
+MAX_DAILY_REPORTS = 3
 
-MAX_FIXTURES = max(
-    1,
-    min(int(os.getenv("MAX_FIXTURES_PER_ANALYSIS", "10")), 30)
-)
+MIN_FORM_MATCHES = 7
+MIN_VALID_SCORES = 7
+MIN_SELECTION_STRENGTH = 70
 
-CACHE_SECONDS = max(
-    0,
-    int(os.getenv("CACHE_SECONDS", "600"))
-)
-
-LOCAL_TZ = timezone.utc
+CACHE_SECONDS = 600
+MIN_KICKOFF_MINUTES = 30
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
 
 log = logging.getLogger("aleph-bet-ai-5.0")
 
 
-# ============================================================
-# FILTRAGE DES MATCHS JEUNES ET RÉSERVES
-# ============================================================
+
+# ==================================================
+# FILTRE SENIORS
+# ==================================================
 
 YOUTH_PATTERN = re.compile(
     r"\bU[\s-]?\d{1,2}\b"
@@ -101,12 +101,12 @@ YOUTH_PATTERN = re.compile(
     r"|\bACADEMY\b"
     r"|\bRESERVES?\b"
     r"|\bB[\s-]?TEAM\b",
-    re.IGNORECASE,
+    re.IGNORECASE
 )
 
-RESERVE_TEAM_PATTERN = re.compile(
+RESERVE_PATTERN = re.compile(
     r"(?:\s+(?:B|II|RESERVE|RESERVES|JUNIOR|JUNIORS))$",
-    re.IGNORECASE,
+    re.IGNORECASE
 )
 
 
@@ -114,79 +114,69 @@ class APIError(Exception):
     pass
 
 
-def parse_dt(value: Any) -> datetime | None:
+def parse_dt(value):
+
     if not isinstance(value, str) or not value:
         return None
 
     try:
-        parsed = datetime.fromisoformat(
+        result = datetime.fromisoformat(
             value.replace("Z", "+00:00")
         )
 
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
+        if result.tzinfo is None:
+            result = result.replace(tzinfo=timezone.utc)
 
-        return parsed.astimezone(timezone.utc)
+        return result.astimezone(timezone.utc)
 
     except ValueError:
         return None
 
 
-def team_name(fixture: dict, side: str) -> str:
+def team_name(fixture, side):
+
     team = fixture.get(side) or {}
 
     if isinstance(team, dict):
-        return str(
-            team.get("name")
-            or (
-                "Équipe domicile"
-                if side == "home"
-                else "Équipe extérieure"
-            )
-        )
+        return str(team.get("name") or "Inconnue")
 
     return str(team)
 
 
-def safe_number(value: Any) -> float | None:
+def number(value):
+
     if isinstance(value, bool):
         return None
 
-    if not isinstance(value, (int, float)):
-        return None
+    if isinstance(value, (int, float)):
+        return float(value)
 
-    return float(value)
+    return None
 
 
-def is_senior_fixture(fixture: dict) -> bool:
-    """
-    Exclut les compétitions jeunes et les équipes réserves.
-
-    Le filtre examine les noms des équipes et les métadonnées
-    de compétition disponibles dans la réponse API.
-    """
-
-    league = fixture.get("league") or {}
-    competition = fixture.get("competition") or {}
-    category = fixture.get("category") or {}
+def is_senior_fixture(fixture):
 
     metadata = []
 
-    for obj in (league, competition, category):
+    for obj in (
+        fixture.get("league"),
+        fixture.get("competition"),
+        fixture.get("category")
+    ):
 
         if isinstance(obj, dict):
+
             for key in (
                 "name",
                 "shortName",
                 "type",
                 "category",
                 "ageGroup",
-                "displayName",
+                "displayName"
             ):
-                value = obj.get(key)
 
-                if value is not None:
-                    metadata.append(str(value))
+                if obj.get(key) is not None:
+                    metadata.append(str(obj[key]))
 
         elif obj:
             metadata.append(str(obj))
@@ -194,16 +184,13 @@ def is_senior_fixture(fixture: dict) -> bool:
     for key in (
         "ageGroup",
         "competitionName",
-        "tournamentName",
+        "tournamentName"
     ):
-        value = fixture.get(key)
 
-        if value is not None:
-            metadata.append(str(value))
+        if fixture.get(key):
+            metadata.append(str(fixture[key]))
 
-    competition_text = " ".join(metadata)
-
-    if YOUTH_PATTERN.search(competition_text):
+    if YOUTH_PATTERN.search(" ".join(metadata)):
         return False
 
     for side in ("home", "away"):
@@ -213,15 +200,16 @@ def is_senior_fixture(fixture: dict) -> bool:
         if YOUTH_PATTERN.search(name):
             return False
 
-        if RESERVE_TEAM_PATTERN.search(name):
+        if RESERVE_PATTERN.search(name):
             return False
 
     return True
 
 
-# ============================================================
-# CLIENT DATASPORTS API
-# ============================================================
+
+# ==================================================
+# DATASPORTS API
+# ==================================================
 
 class DataSportsClient:
 
@@ -230,84 +218,72 @@ class DataSportsClient:
         self.client = httpx.AsyncClient(
             base_url=API_BASE,
             timeout=httpx.Timeout(
-                20.0,
-                connect=8.0
+                25,
+                connect=10
             ),
             headers={
                 "Authorization": f"Bearer {API_KEY}",
                 "Accept": "application/json",
-                "User-Agent": "ALEPH-BET-AI/5.0",
-            },
+                "User-Agent": "ALEPH-BET-AI/5.0"
+            }
         )
 
-        self._last_call = 0.0
-        self._lock = asyncio.Lock()
-
-        self._cache: dict[
-            str,
-            tuple[float, dict]
-        ] = {}
+        self.lock = asyncio.Lock()
+        self.last_call = 0
+        self.cache = {}
 
     async def close(self):
         await self.client.aclose()
 
     async def get(
         self,
-        path: str,
-        params: dict | None = None,
-        cache: bool = True,
-    ) -> dict:
+        path,
+        params=None,
+        cache=True
+    ):
 
-        normalized = urlencode(
+        key = path + "?" + urlencode(
             sorted((params or {}).items())
         )
 
-        key = f"{path}?{normalized}"
-
-        now = time.monotonic()
-        cached = self._cache.get(key)
+        cached = self.cache.get(key)
 
         if (
             cache
             and cached
-            and now - cached[0] < CACHE_SECONDS
+            and time.monotonic() - cached[0] < CACHE_SECONDS
         ):
             return cached[1]
 
-        async with self._lock:
+        async with self.lock:
 
             wait = REQUEST_GAP - (
-                time.monotonic() - self._last_call
+                time.monotonic() - self.last_call
             )
 
             if wait > 0:
                 await asyncio.sleep(wait)
 
             try:
+
                 response = await self.client.get(
                     path,
-                    params=params,
+                    params=params
                 )
 
             except httpx.HTTPError as exc:
+
                 raise APIError(
-                    f"Erreur réseau DataSportsAPI : {exc}"
+                    f"Erreur réseau : {exc}"
                 ) from exc
 
             finally:
-                self._last_call = time.monotonic()
+                self.last_call = time.monotonic()
 
         if response.status_code >= 400:
 
             try:
-                body = response.json()
-
-                detail = str(
-                    body.get("errors")
-                    or body.get("error")
-                    or body
-                )[:300]
-
+                detail = str(response.json())[:300]
             except Exception:
                 detail = response.text[:200]
 
@@ -317,54 +293,46 @@ class DataSportsClient:
 
         try:
             payload = response.json()
-
         except ValueError as exc:
-            raise APIError(
-                "Réponse JSON invalide de DataSportsAPI."
-            ) from exc
+            raise APIError("Réponse JSON invalide.") from exc
 
         if not isinstance(payload, dict):
-            raise APIError(
-                "Format inattendu renvoyé par DataSportsAPI."
-            )
+            raise APIError("Format API inattendu.")
 
         if cache:
-            self._cache[key] = (
+            self.cache[key] = (
                 time.monotonic(),
-                payload,
+                payload
             )
 
         return payload
 
-    async def fixtures_for_date(self, date_utc: str):
+    async def fixtures_for_date(self, date):
 
         fixtures = []
         complete = True
-        pages_used = 0
 
         for page in range(MAX_PAGES):
 
             payload = await self.get(
                 "/v2/fixtures",
                 {
-                    "date": date_utc,
+                    "date": date,
                     "sport": "football",
-                    "page": page,
-                },
+                    "page": page
+                }
             )
 
             rows = payload.get("data") or []
 
             if isinstance(rows, list):
+
                 fixtures.extend(
-                    row
-                    for row in rows
+                    row for row in rows
                     if isinstance(row, dict)
                 )
 
             meta = payload.get("meta") or {}
-
-            pages_used += 1
 
             if meta.get("complete") is False:
                 complete = False
@@ -375,43 +343,32 @@ class DataSportsClient:
         else:
             complete = False
 
-        return fixtures, complete, pages_used
+        return fixtures, complete
 
     async def upcoming(self):
 
         now = datetime.now(timezone.utc)
 
         all_rows = []
-        coverage_complete = True
-        total_pages = 0
+        complete = True
 
         for offset in (0, 1):
 
-            day = (
+            date = (
                 now + timedelta(days=offset)
             ).date().isoformat()
 
-            rows, complete, pages = (
-                await self.fixtures_for_date(day)
-            )
+            rows, coverage = await self.fixtures_for_date(date)
 
             all_rows.extend(rows)
-
-            coverage_complete = (
-                coverage_complete and complete
-            )
-
-            total_pages += pages
+            complete = complete and coverage
 
         unique = {}
 
         for fixture in all_rows:
 
             fixture_id = fixture.get("id")
-
-            start = parse_dt(
-                fixture.get("startTime")
-            )
+            start = parse_dt(fixture.get("startTime"))
 
             status_obj = fixture.get("status") or {}
 
@@ -421,49 +378,43 @@ class DataSportsClient:
                 else str(status_obj)
             )
 
-            if fixture_id is None:
+            if fixture_id is None or start is None:
                 continue
 
-            if start is None:
-                continue
-
-            if start <= now + timedelta(minutes=25):
+            if start <= now + timedelta(
+                minutes=MIN_KICKOFF_MINUTES
+            ):
                 continue
 
             if status not in (
                 "notstarted",
                 "scheduled",
-                "",
+                ""
             ):
                 continue
 
             unique[str(fixture_id)] = fixture
 
-        ordered = sorted(
+        fixtures = sorted(
             unique.values(),
-            key=lambda row: (
-                parse_dt(row.get("startTime")) or now
-            ),
+            key=lambda f: parse_dt(f["startTime"])
         )
 
-        return (
-            ordered,
-            coverage_complete,
-            total_pages,
-        )
+        return fixtures, complete
 
-    async def team_form(self, fixture_id: int):
+    async def team_form(self, fixture_id):
 
         return await self.get(
             f"/v2/fixtures/{fixture_id}/team-form"
         )
 
 
-# ============================================================
-# ANALYSE DE FORME
-# ============================================================
 
-def summarize_form(matches: list[dict]) -> dict | None:
+# ==================================================
+# ANALYSE STATISTIQUE
+# ==================================================
+
+def summarize_form(matches):
 
     rows = matches[-10:]
 
@@ -472,7 +423,7 @@ def summarize_form(matches: list[dict]) -> dict | None:
     counts = {
         "win": 0,
         "draw": 0,
-        "loss": 0,
+        "loss": 0
     }
 
     marks = []
@@ -486,21 +437,14 @@ def summarize_form(matches: list[dict]) -> dict | None:
         if result in counts:
             counts[result] += 1
 
-        marks.append(
-            {
-                "win": "V",
-                "draw": "N",
-                "loss": "D",
-            }.get(result, "?")
-        )
+        marks.append({
+            "win": "V",
+            "draw": "N",
+            "loss": "D"
+        }.get(result, "?"))
 
-        gf = safe_number(
-            match.get("scoreFor")
-        )
-
-        ga = safe_number(
-            match.get("scoreAgainst")
-        )
+        gf = number(match.get("scoreFor"))
+        ga = number(match.get("scoreAgainst"))
 
         if (
             gf is not None
@@ -510,75 +454,64 @@ def summarize_form(matches: list[dict]) -> dict | None:
         ):
             valid.append((gf, ga))
 
-    if len(rows) < 5 or len(valid) < 5:
+    recognized = sum(counts.values())
+
+    if (
+        len(rows) < MIN_FORM_MATCHES
+        or len(valid) < MIN_VALID_SCORES
+        or recognized < MIN_FORM_MATCHES
+    ):
         return None
 
-    gf_avg = (
-        sum(x[0] for x in valid)
-        / len(valid)
-    )
-
-    ga_avg = (
-        sum(x[1] for x in valid)
-        / len(valid)
-    )
-
-    total_avg = gf_avg + ga_avg
+    gf = sum(x[0] for x in valid) / len(valid)
+    ga = sum(x[1] for x in valid) / len(valid)
 
     ppg = (
-        counts["win"] * 3
-        + counts["draw"]
-    ) / len(rows)
+        counts["win"] * 3 + counts["draw"]
+    ) / recognized
 
-    scored_rate = (
-        sum(1 for gf, _ in valid if gf > 0)
-        / len(valid)
-    )
+    scored = sum(
+        1 for a, b in valid if a > 0
+    ) / len(valid)
 
-    conceded_rate = (
-        sum(1 for _, ga in valid if ga > 0)
-        / len(valid)
-    )
+    conceded = sum(
+        1 for a, b in valid if b > 0
+    ) / len(valid)
 
     return {
-        "n": len(rows),
-        "valid": len(valid),
         "form": "-".join(marks[-5:]),
         "wins": counts["win"],
         "draws": counts["draw"],
         "losses": counts["loss"],
         "ppg": ppg,
-        "gf": gf_avg,
-        "ga": ga_avg,
-        "total": total_avg,
-        "scored_rate": scored_rate,
-        "conceded_rate": conceded_rate,
+        "gf": gf,
+        "ga": ga,
+        "total": gf + ga,
+        "scored_rate": scored,
+        "conceded_rate": conceded,
+        "valid": len(valid)
     }
 
 
-# ============================================================
-# CONSTRUCTION DES PRONOSTICS
-# ============================================================
 
-def build_candidates(
-    home: dict,
-    away: dict,
-) -> list[dict]:
+# ==================================================
+# COMPARAISON DES MARCHÉS
+# ==================================================
+
+def build_candidates(home, away):
 
     candidates = []
 
-    combined_total = (
+    total = (
         home["total"] + away["total"]
     ) / 2
 
     both_score = (
-        home["scored_rate"]
-        + away["scored_rate"]
+        home["scored_rate"] + away["scored_rate"]
     ) / 2
 
     both_concede = (
-        home["conceded_rate"]
-        + away["conceded_rate"]
+        home["conceded_rate"] + away["conceded_rate"]
     ) / 2
 
     ppg_gap = home["ppg"] - away["ppg"]
@@ -586,7 +519,7 @@ def build_candidates(
     # PLUS DE 1,5 BUT
 
     if (
-        combined_total >= 2.75
+        total >= 2.75
         and home["gf"] >= 0.95
         and away["gf"] >= 0.95
     ):
@@ -594,24 +527,21 @@ def build_candidates(
         strength = min(
             88,
             55
-            + (combined_total - 2.75) * 12
-            + (both_score - 0.65) * 25,
+            + (total - 2.75) * 12
+            + (both_score - 0.65) * 25
         )
 
         candidates.append({
             "market": "Total de buts",
             "selection": "Plus de 1,5 but",
             "strength": round(strength),
-            "reason": (
-                f"Moyenne de buts cumulés observée : "
-                f"{combined_total:.2f}"
-            ),
+            "reason": f"Moyenne observée : {total:.2f}"
         })
 
     # MOINS DE 3,5 BUTS
 
     if (
-        combined_total <= 2.25
+        total <= 2.25
         and home["ga"] <= 1.25
         and away["ga"] <= 1.25
     ):
@@ -619,21 +549,18 @@ def build_candidates(
         strength = min(
             86,
             54
-            + (2.25 - combined_total) * 14
-            + (1.0 - both_concede) * 12,
+            + (2.25 - total) * 14
+            + (1.0 - both_concede) * 12
         )
 
         candidates.append({
             "market": "Total de buts",
             "selection": "Moins de 3,5 buts",
             "strength": round(strength),
-            "reason": (
-                f"Moyenne de buts cumulés observée : "
-                f"{combined_total:.2f}"
-            ),
+            "reason": f"Moyenne observée : {total:.2f}"
         })
 
-    # LES DEUX ÉQUIPES MARQUENT
+    # BTTS
 
     if (
         home["scored_rate"] >= 0.70
@@ -646,68 +573,54 @@ def build_candidates(
             84,
             53
             + (both_score - 0.70) * 25
-            + (both_concede - 0.60) * 15,
+            + (both_concede - 0.60) * 15
         )
 
         candidates.append({
             "market": "Les deux équipes marquent",
             "selection": "Oui",
             "strength": round(strength),
-            "reason": (
-                f"Équipes ayant marqué : domicile "
-                f"{home['scored_rate']:.0%}, "
-                f"extérieur {away['scored_rate']:.0%}"
-            ),
+            "reason": "Fréquences de buts favorables aux deux équipes."
         })
 
     # DOUBLE CHANCE
 
     if abs(ppg_gap) >= 0.85:
 
-        if ppg_gap > 0:
-            selection = "1X (domicile ou nul)"
-            fav_name = "équipe à domicile"
-
-        else:
-            selection = "X2 (extérieur ou nul)"
-            fav_name = "équipe à l'extérieur"
+        selection = (
+            "1X (domicile ou nul)"
+            if ppg_gap > 0
+            else "X2 (extérieur ou nul)"
+        )
 
         strength = min(
             82,
-            54 + (abs(ppg_gap) - 0.85) * 12,
+            54 + (abs(ppg_gap) - 0.85) * 12
         )
 
         candidates.append({
             "market": "Double chance",
             "selection": selection,
             "strength": round(strength),
-            "reason": (
-                f"Écart de points par match en faveur "
-                f"de l'{fav_name} : {abs(ppg_gap):.2f}"
-            ),
+            "reason": f"Écart de points par match : {abs(ppg_gap):.2f}"
         })
 
     return sorted(
         [
-            candidate
-            for candidate in candidates
-            if candidate["strength"] >= 60
+            c for c in candidates
+            if c["strength"] >= MIN_SELECTION_STRENGTH
         ],
-        key=lambda item: item["strength"],
-        reverse=True,
+        key=lambda c: c["strength"],
+        reverse=True
     )
 
 
-def make_analysis(
-    fixture: dict,
-    form_payload: dict,
-) -> dict | None:
+def make_analysis(fixture, payload):
 
-    # Sécurité supplémentaire : aucune analyse de match jeune.
     if not is_senior_fixture(fixture):
         return None
 
-    data = form_payload.get("data") or {}
+    data = payload.get("data") or {}
 
     if not isinstance(data, dict):
         return None
@@ -715,164 +628,107 @@ def make_analysis(
     home_rows = data.get("home") or []
     away_rows = data.get("away") or []
 
-    if (
-        not isinstance(home_rows, list)
-        or not isinstance(away_rows, list)
-    ):
+    if not isinstance(home_rows, list):
         return None
 
-    home = summarize_form([
-        row
-        for row in home_rows
-        if isinstance(row, dict)
-    ])
+    if not isinstance(away_rows, list):
+        return None
 
-    away = summarize_form([
-        row
-        for row in away_rows
-        if isinstance(row, dict)
-    ])
+    home = summarize_form(home_rows)
+    away = summarize_form(away_rows)
 
     if not home or not away:
         return None
 
-    candidates = build_candidates(
-        home,
-        away,
-    )
+    candidates = build_candidates(home, away)
 
     if not candidates:
         return None
 
-    home_name = team_name(
-        fixture,
-        "home",
-    )
+    start = parse_dt(fixture.get("startTime"))
 
-    away_name = team_name(
-        fixture,
-        "away",
-    )
+    if not start:
+        return None
 
     league_obj = fixture.get("league") or {}
 
     league = (
-        league_obj.get(
-            "name",
-            "Compétition non précisée",
-        )
+        league_obj.get("name", "Inconnue")
         if isinstance(league_obj, dict)
         else str(league_obj)
     )
 
-    start = parse_dt(
-        fixture.get("startTime")
-    )
-
-    kickoff = (
-        start.strftime("%d/%m/%Y à %H:%M UTC")
-        if start
-        else "Horaire indisponible"
-    )
-
-    selected = []
-    used_markets = set()
-
-    for candidate in candidates:
-
-        if candidate["market"] in used_markets:
-            continue
-
-        selected.append(candidate)
-
-        used_markets.add(
-            candidate["market"]
-        )
-
-        if len(selected) == 2:
-            break
+    # UN SEUL MARCHÉ PAR RENCONTRE
 
     return {
-        "fixture_id": str(fixture.get("id")),
-        "home": home_name,
-        "away": away_name,
+        "fixture_id": str(fixture["id"]),
+        "home": team_name(fixture, "home"),
+        "away": team_name(fixture, "away"),
         "league": league,
-        "kickoff": kickoff,
+        "kickoff": start.strftime("%d/%m/%Y %H:%M UTC"),
         "home_form": home,
         "away_form": away,
-        "selections": selected,
-        "data_note": (
-            "Forme récente toutes compétitions confondues. "
-            "Les séries reçues ne garantissent pas un découpage "
-            "domicile/extérieur."
-        ),
+        "selection": candidates[0],
     }
 
 
-# ============================================================
-# STOCKAGE DES SÉLECTIONS
-# ============================================================
+
+# ==================================================
+# STOCKAGE JSON / POSTGRESQL
+# ==================================================
 
 class PickStore:
 
     def __init__(self):
 
         self.database_url = os.getenv(
-            "DATABASE_URL",
-            "",
+            "DATABASE_URL", ""
         ).strip()
 
-        self.path = DATA_FILE
-        self.lock = asyncio.Lock()
-
         if self.database_url.startswith("postgres://"):
-
             self.database_url = self.database_url.replace(
                 "postgres://",
                 "postgresql://",
-                1,
+                1
             )
 
         if self.database_url and psycopg is None:
             raise RuntimeError(
-                "DATABASE_URL défini mais dépendance psycopg manquante."
+                "Dépendance psycopg manquante."
             )
+
+        self.lock = asyncio.Lock()
 
     def connect(self):
 
         return psycopg.connect(
             self.database_url,
-            row_factory=dict_row,
+            row_factory=dict_row
         )
 
     async def init(self):
 
         if self.database_url:
-
-            await asyncio.to_thread(
-                self._init_pg
-            )
+            await asyncio.to_thread(self.init_pg)
 
         else:
 
-            self.path.parent.mkdir(
+            DATA_FILE.parent.mkdir(
                 parents=True,
-                exist_ok=True,
+                exist_ok=True
             )
 
-            if not self.path.exists():
-                self._write_json({
-                    "picks": [],
-                })
+            if not DATA_FILE.exists():
+                self.write_json({"picks": []})
 
-    def _init_pg(self):
+    def init_pg(self):
 
         with self.connect() as conn:
 
             conn.execute(f"""
                 CREATE TABLE IF NOT EXISTS {DB_TABLE} (
                     id BIGSERIAL PRIMARY KEY,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
                     chat_id BIGINT NOT NULL,
                     fixture_id TEXT NOT NULL,
                     home TEXT NOT NULL,
@@ -883,173 +739,153 @@ class PickStore:
                     selection TEXT NOT NULL,
                     strength INTEGER NOT NULL,
                     reason TEXT,
-                    status TEXT NOT NULL DEFAULT 'pending',
+                    status TEXT DEFAULT 'pending',
                     UNIQUE(chat_id, fixture_id, market, selection)
                 )
             """)
 
-    async def add(
-        self,
-        chat_id: int,
-        fixture: dict,
-        candidate: dict,
-    ):
+    def read_json(self):
 
-        item = {
-            "chat_id": int(chat_id),
-            "fixture_id": str(fixture["fixture_id"]),
-            "home": fixture["home"],
-            "away": fixture["away"],
-            "league": fixture["league"],
-            "kickoff": fixture["kickoff"],
-            "market": candidate["market"],
-            "selection": candidate["selection"],
-            "strength": int(candidate["strength"]),
-            "reason": candidate["reason"],
-            "status": "pending",
-        }
+        try:
+            data = json.loads(
+                DATA_FILE.read_text(encoding="utf-8")
+            )
+
+            if isinstance(data.get("picks"), list):
+                return data
+
+        except Exception:
+            pass
+
+        return {"picks": []}
+
+    def write_json(self, data):
+
+        temp = DATA_FILE.with_suffix(".tmp")
+
+        temp.write_text(
+            json.dumps(
+                data,
+                ensure_ascii=False,
+                indent=2
+            ),
+            encoding="utf-8"
+        )
+
+        temp.replace(DATA_FILE)
+
+    async def add(self, chat_id, report):
+
+        c = report["selection"]
+
+        item = (
+            int(chat_id),
+            report["fixture_id"],
+            report["home"],
+            report["away"],
+            report["league"],
+            report["kickoff"],
+            c["market"],
+            c["selection"],
+            c["strength"],
+            c["reason"]
+        )
 
         if self.database_url:
 
             await asyncio.to_thread(
-                self._add_pg,
-                item,
+                self.add_pg,
+                item
             )
 
             return
 
         async with self.lock:
 
-            data = self._read_json()
+            data = self.read_json()
 
             identity = (
-                item["chat_id"],
-                item["fixture_id"],
-                item["market"],
-                item["selection"],
+                item[0], item[1], item[6], item[7]
             )
 
-            already_exists = any(
-                (
+            for row in data["picks"]:
+
+                if (
                     row.get("chat_id"),
                     str(row.get("fixture_id")),
                     row.get("market"),
-                    row.get("selection"),
-                ) == identity
-                for row in data["picks"]
-            )
+                    row.get("selection")
+                ) == identity:
+                    return
 
-            if not already_exists:
+            data["picks"].append({
+                "id": max(
+                    [r.get("id", 0) for r in data["picks"]] + [0]
+                ) + 1,
+                "chat_id": item[0],
+                "fixture_id": item[1],
+                "home": item[2],
+                "away": item[3],
+                "league": item[4],
+                "kickoff": item[5],
+                "market": item[6],
+                "selection": item[7],
+                "strength": item[8],
+                "reason": item[9],
+                "status": "pending",
+                "created_at": datetime.now(timezone.utc).isoformat()
+            })
 
-                item["id"] = max(
-                    [
-                        int(row.get("id", 0))
-                        for row in data["picks"]
-                    ] + [0]
-                ) + 1
+            self.write_json(data)
 
-                item["created_at"] = (
-                    datetime.now(timezone.utc).isoformat()
-                )
-
-                data["picks"].append(item)
-
-                self._write_json(data)
-
-    def _add_pg(self, item):
+    def add_pg(self, item):
 
         with self.connect() as conn:
 
             conn.execute(f"""
                 INSERT INTO {DB_TABLE}
-                (
-                    chat_id,
-                    fixture_id,
-                    home,
-                    away,
-                    league,
-                    kickoff,
-                    market,
-                    selection,
-                    strength,
-                    reason
-                )
+                (chat_id, fixture_id, home, away, league, kickoff,
+                 market, selection, strength, reason)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (
-                    chat_id,
-                    fixture_id,
-                    market,
-                    selection
-                )
+                ON CONFLICT (chat_id, fixture_id, market, selection)
                 DO NOTHING
-            """, (
-                item["chat_id"],
-                item["fixture_id"],
-                item["home"],
-                item["away"],
-                item["league"],
-                item["kickoff"],
-                item["market"],
-                item["selection"],
-                item["strength"],
-                item["reason"],
-            ))
+            """, item)
 
-    async def list_for_chat(self, chat_id: int):
+    async def list(self, chat_id):
 
         if self.database_url:
-
             return await asyncio.to_thread(
-                self._list_pg,
-                chat_id,
+                self.list_pg, chat_id
             )
 
         async with self.lock:
 
             return [
-                row
-                for row in self._read_json()["picks"]
-                if int(row.get("chat_id", 0)) == int(chat_id)
+                r for r in self.read_json()["picks"]
+                if int(r.get("chat_id", 0)) == int(chat_id)
             ]
 
-    def _list_pg(self, chat_id):
+    def list_pg(self, chat_id):
 
         with self.connect() as conn:
 
             rows = conn.execute(
-                f"""
-                SELECT *
-                FROM {DB_TABLE}
-                WHERE chat_id=%s
-                ORDER BY id DESC
-                """,
-                (chat_id,),
+                f"SELECT * FROM {DB_TABLE} WHERE chat_id=%s ORDER BY id DESC",
+                (chat_id,)
             ).fetchall()
 
-            return [
-                dict(row)
-                for row in rows
-            ]
+            return [dict(r) for r in rows]
 
-    async def settle(
-        self,
-        chat_id: int,
-        pick_id: int,
-        status: str,
-    ) -> bool:
+    async def settle(self, chat_id, pick_id, status):
 
         if self.database_url:
-
             return await asyncio.to_thread(
-                self._settle_pg,
-                chat_id,
-                pick_id,
-                status,
+                self.settle_pg, chat_id, pick_id, status
             )
 
         async with self.lock:
 
-            data = self._read_json()
+            data = self.read_json()
 
             for row in data["picks"]:
 
@@ -1059,100 +895,37 @@ class PickStore:
                 ):
 
                     row["status"] = status
-
-                    self._write_json(data)
-
+                    self.write_json(data)
                     return True
 
         return False
 
-    def _settle_pg(
-        self,
-        chat_id,
-        pick_id,
-        status,
-    ):
+    def settle_pg(self, chat_id, pick_id, status):
 
         with self.connect() as conn:
 
             result = conn.execute(
-                f"""
-                UPDATE {DB_TABLE}
-                SET status=%s
-                WHERE chat_id=%s AND id=%s
-                """,
-                (
-                    status,
-                    chat_id,
-                    pick_id,
-                ),
+                f"UPDATE {DB_TABLE} SET status=%s WHERE chat_id=%s AND id=%s",
+                (status, chat_id, pick_id)
             )
 
             return result.rowcount > 0
 
-    def _read_json(self):
-
-        try:
-
-            value = json.loads(
-                self.path.read_text(
-                    encoding="utf-8"
-                )
-            )
-
-            if (
-                isinstance(value, dict)
-                and isinstance(value.get("picks"), list)
-            ):
-                return value
-
-        except (
-            OSError,
-            json.JSONDecodeError,
-        ):
-            pass
-
-        return {
-            "picks": [],
-        }
-
-    def _write_json(self, data):
-
-        temporary = self.path.with_suffix(".tmp")
-
-        temporary.write_text(
-            json.dumps(
-                data,
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-        temporary.replace(self.path)
 
 
-# ============================================================
-# OUTILS TELEGRAM
-# ============================================================
+# ==================================================
+# SERVICES TELEGRAM
+# ==================================================
 
-def services(context: ContextTypes.DEFAULT_TYPE):
-
+def services(context):
     return context.application.bot_data["services"]
 
 
-async def send_long(
-    update: Update,
-    message: str,
-):
+async def send_long(update, message):
 
     while len(message) > 3900:
 
-        cut = message.rfind(
-            "\n\n",
-            0,
-            3900,
-        )
+        cut = message.rfind("\n\n", 0, 3900)
 
         if cut < 1000:
             cut = 3900
@@ -1164,70 +937,78 @@ async def send_long(
         message = message[cut:].lstrip()
 
     if message:
+        await update.effective_message.reply_text(message)
 
-        await update.effective_message.reply_text(
-            message
+
+async def log_update(update, context):
+
+    message = update.effective_message
+
+    if message:
+
+        text = message.text or ""
+
+        command = (
+            text.split()[0]
+            if text.startswith("/")
+            else "message"
+        )
+
+        log.info(
+            "UPDATE reçu : id=%s chat=%s commande=%s",
+            update.update_id,
+            update.effective_chat.id if update.effective_chat else None,
+            command
         )
 
 
-# ============================================================
-# COMMANDE /START
-# ============================================================
+async def error_handler(update, context):
 
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-
-    await update.effective_message.reply_text(
-        f"👑 Bienvenue sur {APP_NAME}\n\n"
-        "⚽ Football seniors uniquement.\n"
-        "🚫 Matchs jeunes et équipes réserves exclus.\n\n"
-        "Commandes :\n"
-        "/foot — analyser les matchs à venir\n"
-        "/pronostics — alias de /foot\n"
-        "/matchs — calendrier des matchs seniors\n"
-        "/bilan — résultats des sélections\n"
-        "/regler ID gagne|perdu|annule — régler une sélection\n"
-        "/statut — état API et stockage\n"
-        "/aide — guide\n\n"
-        "L'indice de solidité est heuristique, pas une probabilité. "
-        "Aucun pari n'est sûr."
+    log.error(
+        "Erreur Telegram",
+        exc_info=context.error
     )
 
 
-# ============================================================
-# COMMANDE /AIDE
-# ============================================================
 
-async def help_cmd(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+# ==================================================
+# COMMANDES
+# ==================================================
+
+async def start(update, context):
 
     await update.effective_message.reply_text(
         f"👑 {APP_NAME}\n\n"
-        "• /foot ou /pronostics : analyse football seniors\n"
-        "• /matchs : matchs seniors à venir\n"
-        "• /bilan : sélections enregistrées\n"
-        "• /regler ID gagne|perdu|annule : enregistrer le résultat réel\n"
-        "• /statut : connexion API et stockage\n\n"
-        "Les compétitions jeunes et les équipes réserves "
-        "sont exclues.\n\n"
-        "Le moteur exige au moins cinq matchs exploitables "
-        "par équipe. Il peut ne proposer aucune sélection "
-        "si les données sont insuffisantes."
+        "⚽ Football seniors uniquement.\n"
+        "🚫 Jeunes et réserves exclus.\n"
+        "🎯 Maximum 3 rencontres par analyse.\n"
+        "🎯 Un seul marché par rencontre.\n"
+        "🛑 Aucun pronostic forcé.\n\n"
+        "/foot — analyser les matchs\n"
+        "/pronostics — alias de /foot\n"
+        "/matchs — calendrier\n"
+        "/bilan — résultats\n"
+        "/regler ID gagne|perdu|annule\n"
+        "/statut — état du système\n"
+        "/aide — guide\n\n"
+        "L'indice de solidité est heuristique, pas une probabilité."
     )
 
 
-# ============================================================
-# COMMANDE /STATUT
-# ============================================================
+async def aide(update, context):
 
-async def status(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+    await update.effective_message.reply_text(
+        f"👑 {APP_NAME}\n\n"
+        "/foot : analyse football\n"
+        "/matchs : matchs seniors\n"
+        "/bilan : résultats enregistrés\n"
+        "/regler ID gagne|perdu|annule\n"
+        "/statut : état API et stockage\n\n"
+        "Maximum 3 rencontres et un seul marché par rencontre."
+    )
+
+
+async def statut(update, context):
 
     svc = services(context)
 
@@ -1235,200 +1016,131 @@ async def status(
 
         payload = await svc["api"].get(
             "/v2/sports",
-            cache=False,
+            cache=False
         )
 
         rows = payload.get("data") or []
 
-        count = (
-            len(rows)
-            if isinstance(rows, list)
-            else 0
-        )
+        count = len(rows) if isinstance(rows, list) else 0
 
         storage = (
-            "PostgreSQL (table dédiée 5.0)"
+            "PostgreSQL"
             if svc["store"].database_url
-            else "JSON local (non durable sur Render)"
+            else "JSON local non durable sur Render"
         )
 
         await update.effective_message.reply_text(
             f"👑 {APP_NAME}\n"
-            "🟢 Connexion DataSportsAPI : accessible\n"
-            f"📚 Sports renvoyés par l'API : {count}\n"
+            "🟢 DataSportsAPI accessible\n"
+            f"📚 Sports API : {count}\n"
             f"🗄️ Stockage : {storage}\n"
-            "⚽ Filtrage : matchs seniors uniquement\n"
+            "⚽ Football uniquement\n"
             "🔐 Clés conservées côté serveur."
         )
 
     except APIError as exc:
 
         await update.effective_message.reply_text(
-            f"🔴 DataSportsAPI inaccessible.\n{exc}"
+            f"🔴 API inaccessible : {exc}"
         )
 
 
-# ============================================================
-# COMMANDE /MATCHS
-# ============================================================
-
-async def list_matches(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def matchs(update, context):
 
     api = services(context)["api"]
 
     await update.effective_message.reply_text(
-        "🔎 Recherche des matchs seniors à venir…"
+        "🔎 Recherche des matchs seniors…"
     )
 
     try:
-
-        fixtures, complete, _ = await api.upcoming()
+        fixtures, complete = await api.upcoming()
 
     except APIError as exc:
 
         await update.effective_message.reply_text(
-            f"⚠️ Impossible de récupérer les matchs.\n{exc}"
+            f"⚠️ {exc}"
         )
 
         return
 
-    senior_fixtures = [
-        fixture
-        for fixture in fixtures
-        if is_senior_fixture(fixture)
+    senior = [
+        f for f in fixtures
+        if is_senior_fixture(f)
     ]
 
-    excluded = (
-        len(fixtures) - len(senior_fixtures)
-    )
-
-    if not senior_fixtures:
+    if not senior:
 
         await update.effective_message.reply_text(
-            "📭 Aucun match senior trouvé dans les dates vérifiées."
+            "📭 Aucun match senior trouvé."
         )
 
         return
 
     lines = [
-        f"👑 {APP_NAME} — ⚽ MATCHS SENIORS À VENIR",
-        f"🚫 Matchs jeunes/réserves exclus : {excluded}",
-        "",
+        f"⚽ MATCHS SENIORS — {APP_NAME}",
+        ""
     ]
 
-    for index, fixture in enumerate(
-        senior_fixtures[:20],
-        1,
-    ):
+    for i, f in enumerate(senior[:20], 1):
 
-        start_time = parse_dt(
-            fixture.get("startTime")
-        )
+        start_time = parse_dt(f.get("startTime"))
 
         when = (
-            start_time.strftime("%d/%m à %H:%M UTC")
-            if start_time
-            else "Horaire inconnu"
+            start_time.strftime("%d/%m %H:%M UTC")
+            if start_time else "Horaire inconnu"
         )
 
-        league_obj = fixture.get("league") or {}
+        league_obj = f.get("league") or {}
 
         league = (
-            league_obj.get(
-                "name",
-                "Compétition inconnue",
-            )
+            league_obj.get("name", "Inconnue")
             if isinstance(league_obj, dict)
             else str(league_obj)
         )
 
         lines.append(
-            f"{index}. {team_name(fixture, 'home')} — "
-            f"{team_name(fixture, 'away')}\n"
+            f"{i}. {team_name(f, 'home')} — {team_name(f, 'away')}\n"
             f"🏆 {league}\n"
             f"🗓 {when}"
         )
 
     if not complete:
+        lines.append("\n⚠️ Couverture API partielle.")
 
-        lines.append(
-            "ℹ️ Liste partielle : des pages supplémentaires "
-            "peuvent exister."
-        )
-
-    await send_long(
-        update,
-        "\n\n".join(lines),
-    )
+    await send_long(update, "\n\n".join(lines))
 
 
-# ============================================================
-# COMMANDE /FOOT ET /PRONOSTICS
-# ============================================================
-
-async def foot(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def foot(update, context):
 
     svc = services(context)
 
     await update.effective_message.reply_text(
-        "🔎 Analyse des matchs seniors en cours…"
+        "🔎 Analyse football seniors en cours…"
     )
 
     try:
-
-        fixtures, complete, _ = await svc["api"].upcoming()
+        fixtures, complete = await svc["api"].upcoming()
 
     except APIError as exc:
 
         await update.effective_message.reply_text(
-            f"⚠️ Récupération impossible.\n{exc}"
+            f"⚠️ Récupération impossible : {exc}"
         )
 
         return
 
-    if not fixtures:
-
-        await update.effective_message.reply_text(
-            "📭 Aucun match futur trouvé dans les dates vérifiées."
-        )
-
-        return
-
-    # Filtrage avant toute analyse.
-    senior_fixtures = [
-        fixture
-        for fixture in fixtures
-        if is_senior_fixture(fixture)
+    senior = [
+        f for f in fixtures
+        if is_senior_fixture(f)
     ]
 
-    excluded = (
-        len(fixtures) - len(senior_fixtures)
-    )
-
-    if not senior_fixtures:
-
-        await update.effective_message.reply_text(
-            "📭 Aucun match senior disponible après filtrage.\n"
-            "Les compétitions jeunes et équipes réserves "
-            "sont exclues."
-        )
-
-        return
+    excluded = len(fixtures) - len(senior)
 
     reports = []
-
     errors = 0
-    examined = 0
 
-    for fixture in senior_fixtures[:MAX_FIXTURES]:
-
-        examined += 1
+    for fixture in senior[:MAX_FIXTURES]:
 
         try:
 
@@ -1436,306 +1148,174 @@ async def foot(
                 int(fixture["id"])
             )
 
-            analysis = make_analysis(
+            report = make_analysis(
                 fixture,
-                payload,
+                payload
             )
 
-            if analysis:
-                reports.append(analysis)
+            if report:
+                reports.append(report)
 
         except (
             APIError,
             ValueError,
             TypeError,
-            KeyError,
+            KeyError
         ) as exc:
 
             errors += 1
 
             log.warning(
-                "Analyse fixture %s : %s",
+                "Match %s ignoré : %s",
                 fixture.get("id"),
-                exc,
+                exc
             )
 
-    # Classement par indice de solidité.
     reports.sort(
-        key=lambda item: max(
-            (
-                selection["strength"]
-                for selection in item["selections"]
-            ),
-            default=0,
-        ),
-        reverse=True,
+        key=lambda r: r["selection"]["strength"],
+        reverse=True
     )
 
-    # IMPORTANT :
-    # Seules les cinq rencontres affichées sont enregistrées.
-    visible_reports = reports[:5]
+    visible = reports[:MAX_DAILY_REPORTS]
 
-    for report in visible_reports:
+    for report in visible:
 
-        for candidate in report["selections"]:
-
-            await svc["store"].add(
-                update.effective_chat.id,
-                report,
-                candidate,
-            )
+        await svc["store"].add(
+            update.effective_chat.id,
+            report
+        )
 
     lines = [
         f"👑 {APP_NAME}",
-        (
-            f"🕒 Vérification : "
-            f"{datetime.now(LOCAL_TZ).strftime('%d/%m/%Y %H:%M')} "
-            "(Côte d'Ivoire)"
-        ),
-        f"🔎 Matchs seniors examinés : {examined}",
-        f"🚫 Matchs jeunes/réserves exclus : {excluded}",
-        (
-            f"📊 Rencontres avec sélections affichées : "
-            f"{len(visible_reports)}"
-        ),
-        "",
+        f"🔎 Matchs seniors examinés : {min(len(senior), MAX_FIXTURES)}",
+        f"🚫 Jeunes/réserves exclus : {excluded}",
+        f"🎯 Rencontres retenues : {len(visible)}/3",
+        ""
     ]
 
-    if not visible_reports:
+    if not visible:
 
         lines.extend([
-            "📭 Aucune sélection ne franchit les filtres.",
-            "Le moteur préfère s'abstenir plutôt que forcer un pronostic.",
+            "📭 Aucune sélection suffisamment solide.",
+            "Le moteur préfère s'abstenir."
         ])
 
-    else:
+    for i, report in enumerate(visible, 1):
 
-        for index, report in enumerate(
-            visible_reports,
-            1,
-        ):
+        h = report["home_form"]
+        a = report["away_form"]
+        c = report["selection"]
 
-            hf = report["home_form"]
-            af = report["away_form"]
-
-            lines.extend([
-                (
-                    f"{index}. {report['home']} — "
-                    f"{report['away']}"
-                ),
-                f"🏆 {report['league']}",
-                f"🗓 {report['kickoff']}",
-                (
-                    f"📊 Forme domicile : {hf['form']} | "
-                    f"Buts marqués/match : {hf['gf']:.2f} | "
-                    f"encaissés : {hf['ga']:.2f}"
-                ),
-                (
-                    f"📊 Forme extérieur : {af['form']} | "
-                    f"Buts marqués/match : {af['gf']:.2f} | "
-                    f"encaissés : {af['ga']:.2f}"
-                ),
-            ])
-
-            for candidate in report["selections"]:
-
-                lines.extend([
-                    (
-                        f"🎯 {candidate['market']} : "
-                        f"{candidate['selection']}"
-                    ),
-                    (
-                        f"🧭 Indice de solidité interne : "
-                        f"{candidate['strength']}/100"
-                    ),
-                    f"📝 {candidate['reason']}",
-                ])
-
-            lines.append(
-                f"ℹ️ {report['data_note']}"
-            )
-
-            lines.append("")
+        lines.extend([
+            f"{i}. {report['home']} — {report['away']}",
+            f"🏆 {report['league']}",
+            f"🗓 {report['kickoff']}",
+            f"📊 Domicile : {h['form']} | buts marqués {h['gf']:.2f} | encaissés {h['ga']:.2f}",
+            f"📊 Extérieur : {a['form']} | buts marqués {a['gf']:.2f} | encaissés {a['ga']:.2f}",
+            f"🎯 {c['market']} : {c['selection']}",
+            f"🧭 Indice interne : {c['strength']}/100",
+            f"📝 {c['reason']}",
+            ""
+        ])
 
     if not complete:
-
-        lines.append(
-            "ℹ️ Couverture partielle : certaines pages de matchs "
-            "n'ont pas été récupérées."
-        )
+        lines.append("⚠️ Couverture des matchs partielle.")
 
     if errors:
-
-        lines.append(
-            f"⚠️ Données indisponibles pour {errors} match(s), ignorés."
-        )
+        lines.append(f"⚠️ {errors} analyse(s) ignorée(s) pour données indisponibles.")
 
     lines.extend([
-        "⚠️ L'indice n'est ni une probabilité ni un taux de réussite.",
-        (
-            "Les confrontations directes ne sont pas inventées "
-            "si l'API ne les fournit pas."
-        ),
-        (
-            "ℹ️ Seules les sélections des rencontres affichées "
-            "sont enregistrées dans le bilan."
-        ),
+        "⚠️ Indice heuristique, pas une probabilité.",
+        "Aucun pari n'est garanti."
     ])
 
-    await send_long(
-        update,
-        "\n".join(lines),
-    )
+    await send_long(update, "\n".join(lines))
 
 
-# ============================================================
-# COMMANDE /BILAN
-# ============================================================
-
-async def bilan(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def bilan(update, context):
 
     rows = await services(
         context
-    )["store"].list_for_chat(
+    )["store"].list(
         update.effective_chat.id
     )
 
     if not rows:
 
         await update.effective_message.reply_text(
-            "📊 Aucun pronostic enregistré pour le moment."
+            "📊 Aucun pronostic enregistré."
         )
 
         return
 
-    wins = sum(
-        row.get("status") == "won"
-        for row in rows
-    )
-
-    losses = sum(
-        row.get("status") == "lost"
-        for row in rows
-    )
-
-    pending = sum(
-        row.get("status", "pending") == "pending"
-        for row in rows
-    )
-
-    void = sum(
-        row.get("status") == "void"
-        for row in rows
-    )
+    wins = sum(r.get("status") == "won" for r in rows)
+    losses = sum(r.get("status") == "lost" for r in rows)
+    pending = sum(r.get("status", "pending") == "pending" for r in rows)
+    void = sum(r.get("status") == "void" for r in rows)
 
     settled = wins + losses
 
     rate = (
         f"{wins / settled * 100:.1f}%"
-        if settled
-        else "pas encore calculable"
+        if settled else "non calculable"
     )
 
     lines = [
         f"📊 BILAN {APP_NAME}",
-        (
-            f"🕒 Mis à jour : "
-            f"{datetime.now(LOCAL_TZ).strftime('%d/%m/%Y %H:%M')} "
-            "(Côte d'Ivoire)"
-        ),
-        f"✅ Gagnés : {wins} | ❌ Perdus : {losses}",
-        f"📈 Taux observé : {rate}",
-        (
-            f"⏳ En attente : {pending} | "
-            f"Annulés : {void}"
-        ),
+        f"✅ Gagnés : {wins}",
+        f"❌ Perdus : {losses}",
+        f"📈 Réussite observée : {rate}",
+        f"⏳ En attente : {pending}",
+        f"➖ Annulés : {void}",
         "",
-        "Dernières sélections :",
+        "Dernières sélections :"
     ]
 
     for row in rows[:15]:
 
-        status_label = {
+        label = {
             "pending": "EN ATTENTE",
             "won": "GAGNÉ",
             "lost": "PERDU",
-            "void": "ANNULÉ",
-        }.get(
-            row.get("status"),
-            row.get("status"),
-        )
+            "void": "ANNULÉ"
+        }.get(row.get("status"), "?")
 
         lines.append(
-            f"ID {row.get('id', '?')} — "
-            f"{row.get('home')} / {row.get('away')}\n"
-            f"{row.get('market')} : "
-            f"{row.get('selection')} — {status_label}"
+            f"ID {row.get('id')} — {row.get('home')} / {row.get('away')}\n"
+            f"{row.get('selection')} — {label}"
         )
 
-    lines.extend([
-        "",
-        "Le taux observé ne porte que sur les sélections réglées.",
-        (
-            "Le règlement est manuel : vérifie le score final "
-            "avant d'utiliser /regler."
-        ),
-    ])
-
-    await send_long(
-        update,
-        "\n\n".join(lines),
-    )
+    await send_long(update, "\n\n".join(lines))
 
 
-# ============================================================
-# COMMANDE /REGLER
-# ============================================================
-
-async def regler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def regler(update, context):
 
     if len(context.args) != 2:
 
         await update.effective_message.reply_text(
-            "Utilisation : /regler ID gagne|perdu|annule\n"
-            "Exemple : /regler 12 gagne"
+            "Utilisation : /regler ID gagne|perdu|annule"
         )
 
         return
 
     try:
-
-        pick_id = int(
-            context.args[0]
-        )
-
+        pick_id = int(context.args[0])
     except ValueError:
-
-        await update.effective_message.reply_text(
-            "L'ID doit être un nombre."
-        )
-
+        await update.effective_message.reply_text("ID invalide.")
         return
 
-    status_map = {
+    mapping = {
         "gagne": "won",
         "perdu": "lost",
-        "annule": "void",
+        "annule": "void"
     }
 
-    status_value = status_map.get(
-        context.args[1].lower()
-    )
+    value = mapping.get(context.args[1].lower())
 
-    if not status_value:
+    if not value:
 
         await update.effective_message.reply_text(
-            "Résultat attendu : gagne, perdu ou annule."
+            "Utilise gagne, perdu ou annule."
         )
 
         return
@@ -1745,72 +1325,58 @@ async def regler(
     )["store"].settle(
         update.effective_chat.id,
         pick_id,
-        status_value,
+        value
     )
 
     await update.effective_message.reply_text(
-        f"✅ Sélection ID {pick_id} mise à jour."
-        if ok
-        else (
-            f"⚠️ Sélection ID {pick_id} "
-            "introuvable dans ton historique."
-        )
+        "✅ Résultat enregistré."
+        if ok else "⚠️ Sélection introuvable."
     )
 
 
-# ============================================================
-# INITIALISATION ET ARRÊT
-# ============================================================
 
-async def post_init(
-    application: Application,
-):
+# ==================================================
+# INITIALISATION
+# ==================================================
+
+async def post_init(application):
 
     api = DataSportsClient()
-
     store = PickStore()
 
     await store.init()
 
     application.bot_data["services"] = {
         "api": api,
-        "store": store,
+        "store": store
     }
 
-    log.info(
-        "%s initialisé.",
-        APP_NAME,
-    )
+    log.info("%s initialisé.", APP_NAME)
 
 
-async def post_shutdown(
-    application: Application,
-):
+async def post_shutdown(application):
 
-    svc = application.bot_data.get(
-        "services"
-    )
+    svc = application.bot_data.get("services")
 
     if svc:
         await svc["api"].close()
 
 
-# ============================================================
-# LANCEMENT DU BOT
-# ============================================================
+
+# ==================================================
+# DÉMARRAGE
+# ==================================================
 
 def main():
 
     if not BOT_TOKEN:
-
         raise RuntimeError(
-            "Variable TELEGRAM_BOT_TOKEN manquante."
+            "TELEGRAM_BOT_TOKEN manquant."
         )
 
     if not API_KEY:
-
         raise RuntimeError(
-            "Variable DATASPORTS_API_KEY manquante."
+            "DATASPORTS_API_KEY manquante."
         )
 
     application = (
@@ -1822,45 +1388,46 @@ def main():
     )
 
     application.add_handler(
-        CommandHandler("start", start)
+        TypeHandler(Update, log_update),
+        group=-1
     )
 
-    application.add_handler(
-        CommandHandler("aide", help_cmd)
-    )
+    application.add_error_handler(error_handler)
 
-    application.add_handler(
-        CommandHandler("statut", status)
-    )
-
-    application.add_handler(
-        CommandHandler("matchs", list_matches)
-    )
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("aide", aide))
+    application.add_handler(CommandHandler("statut", statut))
+    application.add_handler(CommandHandler("matchs", matchs))
 
     application.add_handler(
         CommandHandler(
             ["foot", "pronostics"],
-            foot,
+            foot
         )
     )
 
-    application.add_handler(
-        CommandHandler("bilan", bilan)
-    )
-
-    application.add_handler(
-        CommandHandler("regler", regler)
-    )
+    application.add_handler(CommandHandler("bilan", bilan))
+    application.add_handler(CommandHandler("regler", regler))
 
     if WEBHOOK_URL:
+
+        if not WEBHOOK_PATH:
+            raise RuntimeError(
+                "WEBHOOK_PATH manquant dans Render."
+            )
+
+        if not WEBHOOK_SECRET:
+            raise RuntimeError(
+                "WEBHOOK_SECRET manquant dans Render."
+            )
 
         application.run_webhook(
             listen="0.0.0.0",
             port=PORT,
-            url_path=BOT_TOKEN,
-            webhook_url=f"{WEBHOOK_URL}/{BOT_TOKEN}",
-            secret_token=WEBHOOK_SECRET or None,
-            drop_pending_updates=True,
+            url_path=WEBHOOK_PATH,
+            webhook_url=f"{WEBHOOK_URL}/{WEBHOOK_PATH}",
+            secret_token=WEBHOOK_SECRET,
+            drop_pending_updates=True
         )
 
     else:
